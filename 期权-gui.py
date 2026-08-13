@@ -2113,6 +2113,8 @@ def _sim_ensure_schema(conn):
     strat_cols=[r[1] for r in c.execute("PRAGMA table_info(sim_strategy)").fetchall()]
     if "open_proxy_vix" not in strat_cols:
         c.execute("ALTER TABLE sim_strategy ADD COLUMN open_proxy_vix REAL")
+    if "open_bias" not in strat_cols:
+        c.execute("ALTER TABLE sim_strategy ADD COLUMN open_bias TEXT")  # 开仓时钱龙多空方向，用于转向报警
     c.execute("""CREATE TABLE IF NOT EXISTS sim_strategy_leg (
         leg_id TEXT PRIMARY KEY, strategy_id TEXT, exchange TEXT, product TEXT,
         product_name TEXT, underlying_sym TEXT, option_sym TEXT, option_class TEXT,
@@ -2300,6 +2302,8 @@ class PositionPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self._groups=[]; self._cards={}; self._selected_gid=None
         self._last_snapshot=None  # 最近一次行情快照（切换选中组合时立即刷新波动预估）
+        self._bias_alerted={}  # gid -> 已报警的当前方向（同一次转向只弹一次）
+        self._bias_dialogs=[]  # 非模态弹窗引用，防 GC
         self._atm_cache={}  # product -> 最近一次有效 ATM 均价（快照未含该品种时兜底，避免风险显示"--"）
         self._db_conn=None; self._db_lock=threading.Lock()
         self._pnl_history=deque(maxlen=300); self._last_pnl_persist_ts=0.0
@@ -2478,11 +2482,11 @@ class PositionPanel(QtWidgets.QWidget):
         conn=self._ensure_db()
         with self._db_lock:
             rows=conn.execute(
-                "SELECT strategy_id,strategy_name,open_time,open_proxy_vix,status,close_time,realized_pnl,scope_text "
+                "SELECT strategy_id,strategy_name,open_time,open_proxy_vix,status,close_time,realized_pnl,scope_text,open_bias "
                 "FROM sim_strategy WHERE strategy_id LIKE 'G%' ORDER BY strategy_id DESC"
             ).fetchall()
             for r in rows:
-                sid,name,ot,ov,st,ct,cp,scope=r
+                sid,name,ot,ov,st,ct,cp,scope,ob=r
                 try:
                     gid=int(str(sid)[1:])
                 except Exception:
@@ -2511,7 +2515,7 @@ class PositionPanel(QtWidgets.QWidget):
                     "id":int(gid), "name":name or f"组合{int(gid):02d}", "legs":legs,
                     "open_time":ot or "-", "open_price":open_price, "open_vix":ov,
                     "status":(st or "OPEN"), "closed_time":ct or "", "total_pnl":float(cp or 0.0),
-                    "product":primary
+                    "product":primary, "open_bias":ob or ""
                 }
                 self._groups.append(grp)
         self._publish_position_syms()
@@ -2569,10 +2573,10 @@ class PositionPanel(QtWidgets.QWidget):
                 prem+=sgn*float(leg.get("entry_price",0) or 0)*float(leg.get("multiplier",1) or 1)*int(leg.get("qty",1) or 1)
             conn.execute(
                 "INSERT INTO sim_strategy(strategy_id,strategy_name,strategy_type,scope_text,status,"
-                "open_time,close_time,open_premium,close_premium,realized_pnl,unrealized_pnl,open_proxy_vix,note) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "open_time,close_time,open_premium,close_premium,realized_pnl,unrealized_pnl,open_proxy_vix,open_bias,note) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, grp.get("name",""), "RATIO_SPREAD", scope, "OPEN",
-                 grp.get("open_time",""), "", prem, 0.0, 0.0, 0.0, grp.get("open_vix"), ""))
+                 grp.get("open_time",""), "", prem, 0.0, 0.0, 0.0, grp.get("open_vix"), grp.get("open_bias",""), ""))
             for idx,leg in enumerate(grp.get("legs",[])):
                 leg_id=f"{sid}#{idx:03d}"
                 conn.execute(
@@ -2678,10 +2682,15 @@ class PositionPanel(QtWidgets.QWidget):
         prods=set(leg.get("product","?") for leg in legs)
         gname=f"组合·{'/ '.join(sorted(prods))}"
         primary_product=sorted(prods)[0] if prods else ""
+        try:
+            with _data_lock:
+                open_bias=((_shm.get("qianlong",{}) or {}).get(primary_product) or {}).get("bias","")
+        except Exception:
+            open_bias=""
         grp={"id":gid,"name":gname,"legs":[dict(l) for l in legs],
              "open_time":_t.strftime("%H:%M"),"open_price":open_price,
              "open_vix":open_vix,"status":"OPEN","closed_time":"","total_pnl":0.0,
-             "product":primary_product}
+             "product":primary_product,"open_bias":open_bias}
         for leg in grp["legs"]:
             leg["cur_price"]=leg.get("entry_price",0) or 0; leg["float_pnl"]=0.0
         gid=self._persist_open_group(grp)
@@ -2693,6 +2702,55 @@ class PositionPanel(QtWidgets.QWidget):
         self._rebuild_cards()
         self.close_all_btn.setEnabled(True)
         self._update_summary()
+
+    def check_bias_flip(self, qianlong):
+        """已开仓组合的多空转向报警：钱龙方向与开仓时记录的 open_bias 不一致时弹窗提醒。
+        同一方向只提醒一次；方向敲回开仓方向后重置，再次转向会再提醒。"""
+        if not qianlong:
+            return
+        for grp in self._groups:
+            if grp.get("status")=="CLOSED":
+                continue
+            gid=grp.get("id")
+            cur=((qianlong.get(grp.get("product","")) or {}).get("bias") or "")
+            if not cur:
+                continue
+            ob=grp.get("open_bias") or ""
+            if not ob:
+                # 历史持仓（开仓时未记录方向）：首次见到方向时补记为基准并落库
+                grp["open_bias"]=cur
+                try:
+                    conn=self._ensure_db()
+                    with self._db_lock:
+                        conn.execute("UPDATE sim_strategy SET open_bias=? WHERE strategy_id=?",
+                                     (cur, self._gui_sid(gid)))
+                        conn.commit()
+                except Exception:
+                    pass
+                continue
+            if cur==ob:
+                self._bias_alerted.pop(gid, None)   # 回到开仓方向，重置报警状态
+                continue
+            if self._bias_alerted.get(gid)==cur:
+                continue
+            self._bias_alerted[gid]=cur
+            self._show_bias_alert(grp, ob, cur)
+
+    def _show_bias_alert(self, grp, old_bias, new_bias):
+        dlg=QtWidgets.QMessageBox(self)
+        dlg.setIcon(QtWidgets.QMessageBox.Warning)
+        dlg.setWindowTitle("持仓多空转向提醒")
+        dlg.setText(
+            f"【{grp.get('name','')}】品种 {grp.get('product','')} 钱龙方向发生转向：\n\n"
+            f"开仓时：{old_bias}    →    当前：{new_bias}\n\n"
+            f"请注意该组合的持仓风险。")
+        dlg.setStandardButtons(QtWidgets.QMessageBox.Ok)
+        dlg.setWindowModality(QtCore.Qt.NonModal)
+        dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self._bias_dialogs.append(dlg)
+        dlg.finished.connect(lambda *_: self._bias_dialogs.remove(dlg) if dlg in self._bias_dialogs else None)
+        dlg.show()
+        QtWidgets.QApplication.beep()
 
     def _on_card_selected(self, gid):
         self._selected_gid=gid
@@ -4092,6 +4150,8 @@ class Hub(QtCore.QObject):
                         _bias = f"{_bias} · {_flip}"
                     self.window.sidebar.update_qianlong(
                         _qc, _bias, _qd.get("color", ""))
+            if qianlong:
+                self.window.position_panel.check_bias_flip(qianlong)
                 _order_key = tuple(sorted(vix30_sidebar.keys()))
                 if getattr(self, "_sidebar_order_key", None) != _order_key:
                     self._sidebar_order_key = _order_key
