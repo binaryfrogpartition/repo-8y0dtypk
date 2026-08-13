@@ -2299,6 +2299,7 @@ class PositionPanel(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._groups=[]; self._cards={}; self._selected_gid=None
+        self._last_snapshot=None  # 最近一次行情快照（切换选中组合时立即刷新波动预估）
         self._atm_cache={}  # product -> 最近一次有效 ATM 均价（快照未含该品种时兜底，避免风险显示"--"）
         self._db_conn=None; self._db_lock=threading.Lock()
         self._pnl_history=deque(maxlen=300); self._last_pnl_persist_ts=0.0
@@ -2336,7 +2337,7 @@ class PositionPanel(QtWidgets.QWidget):
         self._vlay.addStretch(1)
         self._scroll.setWidget(self._container)
         lay.addWidget(self._scroll,1)
-        # 波动预估模块：选中组合（无选中时取首个持仓组合）的 ±1.5×日波 × 0~5天预估盈亏
+        # 波动预估模块：选中组合（无选中时取首个持仓组合）的逐日±1×日波 × 0~5天预估盈亏
         self.vol_panel=VolEstimatePanel("波动预估")
         lay.addWidget(self.vol_panel)
 
@@ -2698,6 +2699,7 @@ class PositionPanel(QtWidgets.QWidget):
         for g_id,card in self._cards.items(): card.set_selected(g_id==gid)
         grp=next((g for g in self._groups if g["id"]==gid), None)
         if grp: self.group_selected.emit(list(grp["legs"]), grp["open_price"], grp.get("open_vix"), grp.get("product",""))
+        self._refresh_vol_panel()
 
     def clear_group_selection(self):
         """清除组合选中态：盈亏曲线回到「开仓组合汇总」，取消卡片高亮。
@@ -2707,6 +2709,18 @@ class PositionPanel(QtWidgets.QWidget):
         self._selected_gid=None
         for card in self._cards.values():
             card.set_selected(False)
+        self._refresh_vol_panel()
+
+    def _refresh_vol_panel(self):
+        """用最近快照立即刷新波动预估（选中组合；无选中时取首个未平仓组合）。"""
+        grp=next((g for g in self._groups
+                  if g.get("id")==self._selected_gid and g.get("status")!="CLOSED"), None)
+        if grp is None:
+            grp=next((g for g in self._groups if g.get("status")!="CLOSED"), None)
+        if grp is not None and self._last_snapshot is not None:
+            self.vol_panel.update_view(grp.get("legs") or [], self._last_snapshot)
+        elif grp is None:
+            self.vol_panel.clear_view()
 
     def _on_edit_group(self, gid):
         """点击卡片「编辑」→ 把该组合腿快照发给篮子进行加/减腿/改手数编辑。"""
@@ -2823,14 +2837,9 @@ class PositionPanel(QtWidgets.QWidget):
         self._append_pnl_point(total_open_pnl, group_pnl_map)
         self._update_summary()
         # 波动预估：选中的持仓组合（无选中时取首个未平仓组合）
-        vol_grp=next((g for g in self._groups
-                      if g.get("id")==self._selected_gid and g.get("status")!="CLOSED"), None)
-        if vol_grp is None:
-            vol_grp=next((g for g in self._groups if g.get("status")!="CLOSED"), None)
-        if vol_grp is not None:
-            self.vol_panel.update_view(vol_grp.get("legs") or [], snapshot)
-        else:
-            self.vol_panel.clear_view()
+        if snapshot is not None:
+            self._last_snapshot=snapshot
+        self._refresh_vol_panel()
 
     def _close_group(self, gid):
         grp=next((g for g in self._groups if g.get("id")==gid), None)
