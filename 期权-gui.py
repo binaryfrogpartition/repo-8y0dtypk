@@ -1745,10 +1745,11 @@ VOL_SCENARIO_K    = 1.5          # 情景幅度 = 1.5 × 日均波幅(VWAR9)
 VOL_SCENARIO_DAYS = (0, 1, 2, 3, 4, 5)
 
 
-def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days):
+def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days, iv_lookup=None):
     """波动预估：标的 ±1.5×日均波幅(VWAR9) 情景下，持有 0~5 天的组合预估盈亏。
     口径：第 1 天标的移动 ±1.5×VWAR9 后横盘，之后仅时间价值衰减；
-    每腿 IV 保持当前值不变（leg["iv"] 为百分比）；天数按自然日扣减。
+    每腿 IV 保持当前值不变（百分比；腿自身无 IV 时用 iv_lookup[iid] 兜底）；
+    天数按自然日扣减。
     返回 {"up": [6个盈亏], "down": [6个盈亏]}；数据不全返回 None。"""
     if not legs or not S or S <= 0:
         return None
@@ -1764,6 +1765,8 @@ def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days):
             pnl = 0.0
             for l in legs:
                 iv = l.get("iv")
+                if (iv is None or not isinstance(iv, (int, float)) or float(iv) <= 0) and iv_lookup:
+                    iv = iv_lookup.get(l.get("iid") or "")
                 if iv is None or float(iv) <= 0:
                     return None
                 sigma = float(iv) / 100.0
@@ -1778,6 +1781,82 @@ def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days):
             row.append(pnl)
         out[key] = row
     return out
+
+
+class VolEstimatePanel(QtWidgets.QWidget):
+    """波动预估模块：标的 ±1.5×日均波幅(VWAR9) × 持有 0~5 天的组合预估盈亏 2×6 小表。
+    日均波幅未就绪时用 VIX/√252 折算日波兜底；腿 IV 缺失时从快照 T 型表 IV 兜底。"""
+    def __init__(self, title="波动预估", parent=None):
+        super().__init__(parent)
+        self._title=title
+        lay=QtWidgets.QVBoxLayout(self); lay.setContentsMargins(0,0,0,0); lay.setSpacing(2)
+        self.lbl=QtWidgets.QLabel("")
+        self.lbl.setStyleSheet(f"color:{C.TEXT_MID};font:10px 'SimSun';")
+        lay.addWidget(self.lbl)
+        self.tbl=QtWidgets.QTableWidget()
+        self.tbl.setColumnCount(6)
+        self.tbl.setRowCount(2)
+        self.tbl.setHorizontalHeaderLabels(["当天","+1天","+2天","+3天","+4天","+5天"])
+        self.tbl.setVerticalHeaderLabels(["涨1.5σ","跌1.5σ"])
+        self.tbl.verticalHeader().setFixedWidth(52)
+        self.tbl.verticalHeader().setDefaultSectionSize(22)
+        self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tbl.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.tbl.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.tbl.setStyleSheet(
+            f"QTableWidget{{background:{C.TABLE_BG};color:{C.TEXT_DARK};gridline-color:{C.GRID_LINE};font:10px 'SimSun';}}"
+            f"QHeaderView::section{{background:{C.TOP_BAR_BG};color:{C.TEXT_MID};border:none;border-right:1px solid {C.GRID_LINE};border-bottom:1px solid {C.BORDER_COLOR};font:bold 9px 'SimSun';padding:2px;}}"
+        )
+        self.tbl.setFixedHeight(22*2+24)
+        self.tbl.setVisible(False)
+        lay.addWidget(self.tbl)
+
+    def clear_view(self):
+        self.lbl.setText("")
+        self.tbl.setVisible(False)
+
+    def update_view(self, legs, snapshot):
+        if not legs:
+            self.clear_view()
+            return
+        prod=legs[0].get("product","")
+        p_entry=next((p for p in (snapshot or {}).get("products",[]) if p.get("product")==prod), None)
+        S=float(p_entry.get("price",0) or 0) if p_entry else 0
+        vwar=p_entry.get("vwar") if p_entry else None
+        days=float(p_entry.get("days",0) or 0) if p_entry else 0
+        vix=p_entry.get("vix") if p_entry else None
+        vwar_src="日波"
+        if vwar is None and isinstance(vix,(int,float)) and vix>0:
+            vwar=float(vix)/math.sqrt(252.0)   # 年化VIX% → 日波%
+            vwar_src="VIX折算日波"
+        iv_lookup={}
+        for rw in (p_entry.get("rows",[]) if p_entry else []):
+            for sd in ("c","p"):
+                cell=rw.get(sd)
+                if cell and isinstance(cell.get("iv"),(int,float)) and cell["iv"]>0 and cell.get("option_sym"):
+                    iv_lookup[cell["option_sym"]]=float(cell["iv"])
+        sc=_estimate_vol_scenarios(legs, S, vwar, days, iv_lookup)
+        if not sc:
+            miss=[]
+            if not p_entry: miss.append("品种快照")
+            if p_entry and S<=0: miss.append("标的价")
+            if p_entry and vwar is None: miss.append("日均波幅")
+            if p_entry and days<=0: miss.append("到期天数")
+            if p_entry and S>0 and vwar is not None and days>0: miss.append("腿IV")
+            self.lbl.setText(f"{self._title} --（缺: {'/'.join(miss) or '数据'}）")
+            self.lbl.setStyleSheet(f"color:{C.TEXT_MID};font:10px 'SimSun';")
+            self.tbl.setVisible(False)
+            return
+        self.lbl.setText(
+            f"{self._title}（标的±{VOL_SCENARIO_K}×{vwar_src} {vwar:.2f}% · 剩余{days:.0f}天 · IV不变）：")
+        self.lbl.setStyleSheet(f"color:{C.TEXT_MID};font:bold 10px 'SimSun';")
+        for ri,key in enumerate(("up","down")):
+            for ci,pnl in enumerate(sc[key]):
+                it=QtWidgets.QTableWidgetItem(f"{pnl:+.0f}")
+                it.setTextAlignment(QtCore.Qt.AlignCenter)
+                it.setForeground(QtGui.QColor("#2E7D32" if pnl>=0 else "#C62828"))
+                self.tbl.setItem(ri,ci,it)
+        self.tbl.setVisible(True)
 
 
 # ─────────────── 玻璃拟态组合卡片（护眼暖色）───────────────
@@ -2167,6 +2246,9 @@ class PositionPanel(QtWidgets.QWidget):
         self._vlay.addStretch(1)
         self._scroll.setWidget(self._container)
         lay.addWidget(self._scroll,1)
+        # 波动预估模块：选中组合（无选中时取首个持仓组合）的 ±1.5×日波 × 0~5天预估盈亏
+        self.vol_panel=VolEstimatePanel("波动预估")
+        lay.addWidget(self.vol_panel)
 
         self._ensure_db()
         self._load_persisted_groups()
@@ -2614,6 +2696,7 @@ class PositionPanel(QtWidgets.QWidget):
     def update_prices(self, tc, snapshot=None):
         if not self._groups:
             self._append_pnl_point(0.0,{})
+            self.vol_panel.clear_view()
             return
         total_open_pnl=0.0
         group_pnl_map={}
@@ -2649,6 +2732,15 @@ class PositionPanel(QtWidgets.QWidget):
                 card.update_risk(risk, ok and (atm_avg is not None), atm_avg)
         self._append_pnl_point(total_open_pnl, group_pnl_map)
         self._update_summary()
+        # 波动预估：选中的持仓组合（无选中时取首个未平仓组合）
+        vol_grp=next((g for g in self._groups
+                      if g.get("id")==self._selected_gid and g.get("status")!="CLOSED"), None)
+        if vol_grp is None:
+            vol_grp=next((g for g in self._groups if g.get("status")!="CLOSED"), None)
+        if vol_grp is not None:
+            self.vol_panel.update_view(vol_grp.get("legs") or [], snapshot)
+        else:
+            self.vol_panel.clear_view()
 
     def _close_group(self, gid):
         grp=next((g for g in self._groups if g.get("id")==gid), None)
@@ -2765,26 +2857,8 @@ class BasketPanel(QtWidgets.QWidget):
         self.risk_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:11px 'SimSun';")
         lay.addWidget(self.risk_lbl)
         # 波动预估（±1.5×日均波幅 × 持有0~5天，Black-76 重估，不落库）
-        self.vol_lbl=QtWidgets.QLabel("")
-        self.vol_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:10px 'SimSun';")
-        lay.addWidget(self.vol_lbl)
-        self.vol_table=QtWidgets.QTableWidget()
-        self.vol_table.setColumnCount(6)
-        self.vol_table.setRowCount(2)
-        self.vol_table.setHorizontalHeaderLabels(["当天","+1天","+2天","+3天","+4天","+5天"])
-        self.vol_table.setVerticalHeaderLabels(["涨1.5σ","跌1.5σ"])
-        self.vol_table.verticalHeader().setFixedWidth(52)
-        self.vol_table.verticalHeader().setDefaultSectionSize(22)
-        self.vol_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self.vol_table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
-        self.vol_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
-        self.vol_table.setStyleSheet(
-            f"QTableWidget{{background:{C.TABLE_BG};color:{C.TEXT_DARK};gridline-color:{C.GRID_LINE};font:10px 'SimSun';}}"
-            f"QHeaderView::section{{background:{C.TOP_BAR_BG};color:{C.TEXT_MID};border:none;border-right:1px solid {C.GRID_LINE};border-bottom:1px solid {C.BORDER_COLOR};font:bold 9px 'SimSun';padding:2px;}}"
-        )
-        self.vol_table.setFixedHeight(22*2+24)
-        self.vol_table.setVisible(False)
-        lay.addWidget(self.vol_table)
+        self.vol_panel=VolEstimatePanel("波动预估")
+        lay.addWidget(self.vol_panel)
         self.table=QtWidgets.QTableWidget()
         self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels(["方向","手数","合约","C/P","行权价","入场价","删"])
@@ -2881,35 +2955,7 @@ class BasketPanel(QtWidgets.QWidget):
         self._update_vol_estimate(legs, snapshot)
 
     def _update_vol_estimate(self, legs, snapshot):
-        """波动预估 2×6 小表：标的 ±1.5×日均波幅(VWAR9)，持有 0~5 天（Black-76 重估）。"""
-        if not legs:
-            self.vol_lbl.setText("")
-            self.vol_table.setVisible(False)
-            return
-        prod=legs[0].get("product","")
-        p_entry=None
-        for p in (snapshot or {}).get("products", []):
-            if p.get("product")==prod:
-                p_entry=p; break
-        S=float(p_entry.get("price",0) or 0) if p_entry else 0
-        vwar=p_entry.get("vwar") if p_entry else None
-        days=float(p_entry.get("days",0) or 0) if p_entry else 0
-        sc=_estimate_vol_scenarios(legs, S, vwar, days)
-        if not sc:
-            self.vol_lbl.setText("波动预估 --（等待日均波幅/IV/到期数据）")
-            self.vol_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:10px 'SimSun';")
-            self.vol_table.setVisible(False)
-            return
-        self.vol_lbl.setText(
-            f"波动预估（标的±{VOL_SCENARIO_K}×日波 {vwar:.2f}% · 剩余{days:.0f}天 · IV不变）：")
-        self.vol_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:bold 10px 'SimSun';")
-        for ri,key in enumerate(("up","down")):
-            for ci,pnl in enumerate(sc[key]):
-                it=QtWidgets.QTableWidgetItem(f"{pnl:+.0f}")
-                it.setTextAlignment(QtCore.Qt.AlignCenter)
-                it.setForeground(QtGui.QColor("#2E7D32" if pnl>=0 else "#C62828"))
-                self.vol_table.setItem(ri,ci,it)
-        self.vol_table.setVisible(True)
+        self.vol_panel.update_view(legs, snapshot)
 
     def _clear(self):
         self._basket.clear(); self._render(); self.basket_changed.emit([]); self.risk_lbl.setText("")
@@ -6598,6 +6644,19 @@ def _tqsdk_main_loop(api):
                     days30 = float(p30.get("expire_date_days", 0) or 0)
                 except Exception:
                     days30 = 0
+                if days30 <= 0:
+                    # 从窗口内任一期权 Quote 取剩余自然日（expire_rest_days / 到期时间戳）
+                    for pair30d in fe30.values():
+                        for sym30d in (pair30d.get("CALL"), pair30d.get("PUT")):
+                            q30d = quote_map.get(sym30d) if sym30d else None
+                            if q30d is None:
+                                continue
+                            dv30 = _option_expire_days(q30d, sym=sym30d)
+                            if dv30 and dv30 > 0:
+                                days30 = float(dv30)
+                                break
+                        if days30 > 0:
+                            break
                 products_snapshot.append({
                     "exchange":   p30["exchange"],
                     "product":    code30,
