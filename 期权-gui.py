@@ -1225,6 +1225,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ("fresh","行情时间"),
             ("volume","近月期权成交量"),
             ("days","到期剩余"),
+            ("vwar","日均波幅"),
             ("cp","C/P档数"),
         ]
         for key,label in metric_defs:
@@ -1405,6 +1406,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sidebar.set_active(code)
         self.sidebar.update_product_stats(code, price, call_c, put_c, vix_raw, exchange, opt_volume,
                                           expire_date, underlying)
+
+    def update_vwar_metric(self, vwar, price, strikes):
+        """顶部「日均波幅」指标：VWAR9% 及折算的期权行权价档位数
+        （标的价×日波 ÷ 相邻档间距，间距取相邻行权价差的中位数）。"""
+        if vwar is None or not price:
+            self.metric["vwar"].set_value("-", "日均波幅")
+            return
+        ks=sorted({float(k) for k in (strikes or []) if k})
+        step=None
+        if len(ks)>=2:
+            diffs=sorted(ks[i+1]-ks[i] for i in range(len(ks)-1))
+            if diffs:
+                step=diffs[len(diffs)//2]
+        amp=float(price)*float(vwar)/100.0
+        if step and step>0:
+            self.metric["vwar"].set_value(f"{vwar:.2f}%", f"日均波幅 · ≈{amp/step:.1f}档")
+        else:
+            self.metric["vwar"].set_value(f"{vwar:.2f}%", "日均波幅")
 
     def update_sidebar_bulk_stats(self, stats_map):
         for code, d in (stats_map or {}).items():
@@ -1745,11 +1764,34 @@ VOL_SCENARIO_K    = 1.0          # 情景幅度 = 1 × 日均波幅(VWAR9)，逐
 VOL_SCENARIO_DAYS = (0, 1, 2, 3, 4, 5)
 
 
-def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days, iv_lookup=None):
+def _interp_smile(pts, k):
+    """IV 微笑曲线线性插值。pts: 已按行权价升序的 [(K, iv%), ...]；超出端点取端点值。
+    无数据返回 None。"""
+    if not pts:
+        return None
+    if k <= pts[0][0]:
+        return pts[0][1]
+    if k >= pts[-1][0]:
+        return pts[-1][1]
+    for i in range(1, len(pts)):
+        k0, v0 = pts[i-1]
+        k1, v1 = pts[i]
+        if k <= k1:
+            if k1 == k0:
+                return v1
+            w = (k - k0) / (k1 - k0)
+            return v0 + w * (v1 - v0)
+    return pts[-1][1]
+
+
+def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days, iv_lookup=None, smile=None):
     """波动预估：标的逐日累积涨/跌 1×日均波幅(VWAR9)，持有 0~5 天的组合预估盈亏。
     口径：第 d 天标的累计变动 ±d×VWAR9（复利累积 (1±日波)^d），同时时间价值衰减 d 天；
-    当天(d=0) 为当前价基准；每腿 IV 保持当前值不变（百分比；腿自身无 IV 时用
-    iv_lookup[iid] 兜底）；天数按自然日扣减。
+    当天(d=0) 为当前价基准；天数按自然日扣减。
+    IV 预估：smile 为当前 IV 微笑曲线 {"CALL":[(K,iv%)...],"PUT":[...]}（升序）。
+    标的移到 F' 后，按 sticky-moneyness 取等效行权价 K×S/F' 在微笑上的 IV 偏移量
+    叠加到该腿当前 IV 上（跌时虚值 Put 的 IV 随偏斜上升）；无微笑数据时 IV 保持不变。
+    腿自身无 IV 时用 iv_lookup[iid] 兜底（百分比）。
     返回 {"up": [6个盈亏], "down": [6个盈亏]}；数据不全返回 None。"""
     if not legs or not S or S <= 0:
         return None
@@ -1769,9 +1811,18 @@ def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days, iv_lookup=None):
                     iv = iv_lookup.get(l.get("iid") or "")
                 if iv is None or float(iv) <= 0:
                     return None
-                sigma = float(iv) / 100.0
+                iv = float(iv)
+                K = float(l.get("strike", 0) or 0)
+                pts = (smile or {}).get(l.get("opt_type") or "")
+                if pts and F2 > 0 and K > 0:
+                    # sticky-moneyness：新价下等效 moneyness 对应的当前微笑 IV 偏移
+                    iv_now = _interp_smile(pts, K)
+                    iv_eq  = _interp_smile(pts, K * float(S) / F2)
+                    if iv_now is not None and iv_eq is not None:
+                        iv = max(1.0, iv + (iv_eq - iv_now))
+                sigma = iv / 100.0
                 price2 = _black76_price(
-                    F2, float(l.get("strike", 0) or 0), T2, sigma,
+                    F2, K, T2, sigma,
                     RISK_FREE_RATE, l.get("opt_type") == "CALL")
                 if price2 is None:
                     return None
@@ -1838,12 +1889,20 @@ class VolEstimatePanel(QtWidgets.QWidget):
             vwar=float(vix)/math.sqrt(252.0)   # 年化VIX% → 日波%
             vwar_src="VIX折算日波"
         iv_lookup={}
+        smile={"CALL":[],"PUT":[]}
         for rw in (p_entry.get("rows",[]) if p_entry else []):
-            for sd in ("c","p"):
+            for sd,oc in (("c","CALL"),("p","PUT")):
                 cell=rw.get(sd)
-                if cell and isinstance(cell.get("iv"),(int,float)) and cell["iv"]>0 and cell.get("option_sym"):
-                    iv_lookup[cell["option_sym"]]=float(cell["iv"])
-        sc=_estimate_vol_scenarios(legs, S, vwar, days, iv_lookup)
+                if cell and isinstance(cell.get("iv"),(int,float)) and cell["iv"]>0:
+                    if cell.get("option_sym"):
+                        iv_lookup[cell["option_sym"]]=float(cell["iv"])
+                    try:
+                        smile[oc].append((float(rw.get("K",0) or 0), float(cell["iv"])))
+                    except Exception:
+                        pass
+        for oc in smile:
+            smile[oc].sort(key=lambda x: x[0])
+        sc=_estimate_vol_scenarios(legs, S, vwar, days, iv_lookup, smile)
         if not sc:
             miss=[]
             if not p_entry: miss.append("品种快照")
@@ -1870,8 +1929,9 @@ class VolEstimatePanel(QtWidgets.QWidget):
             if be_idx is not None:
                 be_notes.append(f"{'涨' if key=='up' else '跌'}方向约第{VOL_SCENARIO_DAYS[be_idx]}天到平衡")
         be_txt = (" · " + "，".join(be_notes)) if be_notes else ""
+        iv_mode = "IV随微笑外推" if (smile.get("CALL") or smile.get("PUT")) else "IV不变"
         self.lbl.setText(
-            f"{self._title}（标的逐日±1×{vwar_src} {vwar:.2f}% · 剩余{days:.0f}天 · IV不变{be_txt}）：")
+            f"{self._title}（标的逐日±1×{vwar_src} {vwar:.2f}% · 剩余{days:.0f}天 · {iv_mode}{be_txt}）：")
         self.lbl.setStyleSheet(f"color:{C.TEXT_MID};font:bold 10px 'SimSun';")
         self.tbl.setVisible(True)
         self._fit_height()
@@ -4069,6 +4129,9 @@ class Hub(QtCore.QObject):
                 info.get("is_trading", True),
                 vix30_v, live,
                 info.get("trade_date"))
+            self.window.update_vwar_metric(
+                cur_prod.get("vwar") if cur_prod else None,
+                S30, [r.get("K") for r in rows30])
         else:
             # 数据未就绪：清空 T 型表
             self.window.table.setRowCount(0)
