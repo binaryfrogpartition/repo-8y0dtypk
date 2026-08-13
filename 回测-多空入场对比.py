@@ -21,11 +21,17 @@ TQ_USER = "18365470981"
 TQ_PASS = "Woaini1314@"
 
 PRODUCTS = {
-    # 主连代码, 合约乘数, 行权价档间距(近似交易所规则)
-    "fu": ("KQ.m@SHFE.fu", 10, 50),
-    "ag": ("KQ.m@SHFE.ag", 15, 100),
+    # 主连代码, 合约乘数（行权价档间距按标的价动态取“整数好档”≈S×1.5%）
+    "fu": ("KQ.m@SHFE.fu", 10),
+    "ag": ("KQ.m@SHFE.ag", 15),
+    "au": ("KQ.m@SHFE.au", 1000),
+    "cu": ("KQ.m@SHFE.cu", 5),
+    "rb": ("KQ.m@SHFE.rb", 10),
+    "al": ("KQ.m@SHFE.al", 5),
+    "zn": ("KQ.m@SHFE.zn", 5),
+    "ru": ("KQ.m@SHFE.ru", 10),
 }
-BACKTEST_DAYS = 30          # 回测最近N个自然日
+BACKTEST_DAYS = 180         # 回测最近N个自然日（5min 单序列上限 8000 根≈110 天，实际取两者交集）
 HOLD_TRADE_DAYS = 5         # 最长持有交易日
 RATIO_N = 2                 # 1:2
 BUY_OTM_STEPS = 1           # 买腿虚值档数
@@ -132,7 +138,7 @@ def dir_lon(highs, lows, closes, volumes):
 
 
 # ---------- 交易模拟 ----------
-def simulate(kl, entries, mult, step, bars_per_day, label, daily_vol_pct):
+def simulate(kl, entries, mult, bars_per_day, label, daily_vol_pct):
     """entries: [(bar_idx, +1/-1)]。返回统计 dict。
     kl: dict(datetime, open, high, low, close) 列表（回测期内 K 线，含 close 序列）。"""
     closes = [b["close"] for b in kl]
@@ -150,6 +156,7 @@ def simulate(kl, entries, mult, step, bars_per_day, label, daily_vol_pct):
         S0 = closes[idx]
         is_call = side > 0
         sgn = 1.0 if is_call else -1.0
+        step = nice_step(S0)
         k_buy = (round(S0 / step) + int(sgn * BUY_OTM_STEPS)) * step
         k_sell = (round(S0 / step) + int(sgn * SELL_OTM_STEPS)) * step
         T0 = OPT_TTM_DAYS / 365.0
@@ -194,6 +201,16 @@ def simulate(kl, entries, mult, step, bars_per_day, label, daily_vol_pct):
     }
 
 
+def nice_step(S):
+    """动态行权价档间距：≈S×1.5% 向 1/2/2.5/5×10^k 取整。"""
+    raw = S * 0.015
+    k = 10 ** math.floor(math.log10(raw))
+    for m in (1, 2, 2.5, 5, 10):
+        if raw <= m * k:
+            return m * k
+    return 10 * k
+
+
 def state_to_entries(states):
     """状态序列 → 入场事件（状态从非X变为X的那根，用下一根开仓则由 simulate 内部 idx+1 处理）。"""
     ev = []
@@ -209,7 +226,7 @@ def main():
     results = {}
     try:
         cutoff = (dt.datetime.now() - dt.timedelta(days=BACKTEST_DAYS)).timestamp() * 1e9
-        for prod, (sym, mult, step) in PRODUCTS.items():
+        for prod, (sym, mult) in PRODUCTS.items():
             k5 = api.get_kline_serial(sym, 300, 8000)
             k15 = api.get_kline_serial(sym, 900, 8000)
 
@@ -270,13 +287,13 @@ def main():
                         break
 
             rows = [
-                simulate(b5, state_to_entries(st_a), mult, step, bars5_per_day,
+                simulate(b5, state_to_entries(st_a), mult, bars5_per_day,
                          "A 5min EMA排列", daily_vol_pct),
-                simulate(b15, ev_b, mult, step, bars15_per_day,
+                simulate(b15, ev_b, mult, bars15_per_day,
                          "B 15min LON转色", daily_vol_pct),
-                simulate(b15, state_to_entries(st_c), mult, step, bars15_per_day,
+                simulate(b15, state_to_entries(st_c), mult, bars15_per_day,
                          "C 15min EMA排列", daily_vol_pct),
-                simulate(b5, ev_d, mult, step, bars5_per_day,
+                simulate(b5, ev_d, mult, bars5_per_day,
                          "D LON+5minEMA确认", daily_vol_pct),
             ]
             results[prod] = (rows, daily_vol_pct, len(b5), len(b15))
@@ -286,7 +303,7 @@ def main():
     # 输出 markdown 对比表
     lines = [f"# 多空入场器回测对比（最近{BACKTEST_DAYS}天 · 合成1:{RATIO_N}比例价差 · Black-76重估）", ""]
     for prod, (rows, dv, n5, n15) in results.items():
-        lines.append(f"## {prod.upper()}（日均波幅≈{dv:.2f}% · 5min×{n5}根 / 15min×{n15}根）")
+        lines.append(f"## {prod.upper()}（日均波幅≈{dv:.2f}% · 5min×{n5}根≈{n5/69:.0f}交易日 / 15min×{n15}根≈{n15/23:.0f}交易日）")
         lines.append("")
         lines.append("| 方案 | 信号数 | 胜率% | 平均盈亏(元) | P5分位(元) | 最大亏损(元) | 方向命中率% | 踩雷率%(触卖腿价) |")
         lines.append("|---|---|---|---|---|---|---|---|")
