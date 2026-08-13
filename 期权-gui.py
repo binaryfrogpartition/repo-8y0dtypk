@@ -1691,12 +1691,13 @@ def _atm_avg_for_product(snapshot, product):
 
 def _estimate_ratio_risk(legs, atm_avg):
     """比例价差预估风险（元，动态实时）。返回 (risk, ok)。
-    预估风险 = [ |K卖−K买| − (比例数−1)×((ATM_Call现价+ATM_Put现价)/2) ] × 合约乘数
+    预估风险 = [ |K卖−K买| − (比例数−1)×((ATM_Call现价+ATM_Put现价)/2) ] × 合约乘数 × 组数
       · 比例数 = round(卖方总手数 / 买方总手数)（如 买3/卖6 → 2，买1/卖3 → 3）
       · (比例数−1) = 归一化后未对冲的卖方腿数（1:2→1，1:3→2）
-      · 按比例归一化的每单位计算，不乘实际手数、不含净权利金
+      · 组数 = 买方总手数（归一化到 1:N 后，1 份买腿 = 1 组），总风险随实际手数缩放
+      · 不含净权利金
     示例：组合08(买3 C15000/卖6 C16000, ATM均价778.75, 乘数15)
-          = (1000 − 1×778.75) × 15 = 3318.75 元
+          = (1000 − 1×778.75) × 15 × 3 = 9956.25 元
     """
     if not legs:
         return 0.0, False
@@ -1716,8 +1717,67 @@ def _estimate_ratio_risk(legs, atm_avg):
         return sum(float(l.get("strike", 0) or 0) * _q(l) for l in ls) / q
     k_buy = _wk("BUY"); k_sell = _wk("SELL")
     width = abs(k_sell - k_buy)
-    risk = (width - (ratio_n - 1) * float(atm_avg or 0)) * mult
+    risk = (width - (ratio_n - 1) * float(atm_avg or 0)) * mult * buy_qty
     return risk, True
+
+
+def _norm_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _black76_price(F, K, T, sigma, r=RISK_FREE_RATE, is_call=True):
+    """Black-76 期货期权定价（欧式）。F/K 期货价与行权价，T 年化剩余期限，
+    sigma 波动率（小数，0.25=25%）。T<=0 或 sigma<=0 退化为内在价值。"""
+    if F <= 0 or K <= 0:
+        return None
+    if T <= 0 or sigma <= 0:
+        return max(F - K, 0.0) if is_call else max(K - F, 0.0)
+    sq = sigma * math.sqrt(T)
+    d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / sq
+    d2 = d1 - sq
+    df = math.exp(-r * T)
+    if is_call:
+        return df * (F * _norm_cdf(d1) - K * _norm_cdf(d2))
+    return df * (K * _norm_cdf(-d2) - F * _norm_cdf(-d1))
+
+
+VOL_SCENARIO_K    = 1.5          # 情景幅度 = 1.5 × 日均波幅(VWAR9)
+VOL_SCENARIO_DAYS = (0, 1, 2, 3, 4, 5)
+
+
+def _estimate_vol_scenarios(legs, S, vwar_pct, expire_days):
+    """波动预估：标的 ±1.5×日均波幅(VWAR9) 情景下，持有 0~5 天的组合预估盈亏。
+    口径：第 1 天标的移动 ±1.5×VWAR9 后横盘，之后仅时间价值衰减；
+    每腿 IV 保持当前值不变（leg["iv"] 为百分比）；天数按自然日扣减。
+    返回 {"up": [6个盈亏], "down": [6个盈亏]}；数据不全返回 None。"""
+    if not legs or not S or S <= 0:
+        return None
+    if vwar_pct is None or not expire_days or expire_days <= 0:
+        return None
+    move = VOL_SCENARIO_K * float(vwar_pct) / 100.0
+    out = {}
+    for key, sgn in (("up", 1.0), ("down", -1.0)):
+        F2 = float(S) * (1.0 + sgn * move)
+        row = []
+        for d in VOL_SCENARIO_DAYS:
+            T2 = max(float(expire_days) - d, 0.0) / 365.0
+            pnl = 0.0
+            for l in legs:
+                iv = l.get("iv")
+                if iv is None or float(iv) <= 0:
+                    return None
+                sigma = float(iv) / 100.0
+                price2 = _black76_price(
+                    F2, float(l.get("strike", 0) or 0), T2, sigma,
+                    RISK_FREE_RATE, l.get("opt_type") == "CALL")
+                if price2 is None:
+                    return None
+                sign = 1.0 if l.get("side", "BUY") == "BUY" else -1.0
+                pnl += (sign * (price2 - float(l.get("entry_price", 0) or 0))
+                        * float(l.get("multiplier", 1) or 1) * int(l.get("qty", 1) or 1))
+            row.append(pnl)
+        out[key] = row
+    return out
 
 
 # ─────────────── 玻璃拟态组合卡片（护眼暖色）───────────────
@@ -2704,6 +2764,27 @@ class BasketPanel(QtWidgets.QWidget):
         self.risk_lbl=QtWidgets.QLabel("")
         self.risk_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:11px 'SimSun';")
         lay.addWidget(self.risk_lbl)
+        # 波动预估（±1.5×日均波幅 × 持有0~5天，Black-76 重估，不落库）
+        self.vol_lbl=QtWidgets.QLabel("")
+        self.vol_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:10px 'SimSun';")
+        lay.addWidget(self.vol_lbl)
+        self.vol_table=QtWidgets.QTableWidget()
+        self.vol_table.setColumnCount(6)
+        self.vol_table.setRowCount(2)
+        self.vol_table.setHorizontalHeaderLabels(["当天","+1天","+2天","+3天","+4天","+5天"])
+        self.vol_table.setVerticalHeaderLabels(["涨1.5σ","跌1.5σ"])
+        self.vol_table.verticalHeader().setFixedWidth(52)
+        self.vol_table.verticalHeader().setDefaultSectionSize(22)
+        self.vol_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.vol_table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self.vol_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.vol_table.setStyleSheet(
+            f"QTableWidget{{background:{C.TABLE_BG};color:{C.TEXT_DARK};gridline-color:{C.GRID_LINE};font:10px 'SimSun';}}"
+            f"QHeaderView::section{{background:{C.TOP_BAR_BG};color:{C.TEXT_MID};border:none;border-right:1px solid {C.GRID_LINE};border-bottom:1px solid {C.BORDER_COLOR};font:bold 9px 'SimSun';padding:2px;}}"
+        )
+        self.vol_table.setFixedHeight(22*2+24)
+        self.vol_table.setVisible(False)
+        lay.addWidget(self.vol_table)
         self.table=QtWidgets.QTableWidget()
         self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels(["方向","手数","合约","C/P","行权价","入场价","删"])
@@ -2771,6 +2852,7 @@ class BasketPanel(QtWidgets.QWidget):
         self.open_btn.setStyleSheet(self._OPEN_STYLE)
         self.edit_bar.setVisible(False)
         self.risk_lbl.setText("")
+        self._update_vol_estimate(None, None)
         self._render(); self.basket_changed.emit([])
 
     def _refresh_risk(self):
@@ -2784,6 +2866,7 @@ class BasketPanel(QtWidgets.QWidget):
         legs=self.get_legs()
         if not legs:
             self.risk_lbl.setText("")
+            self._update_vol_estimate(None, None)
             return
         prod=legs[0].get("product","")
         atm_avg=_atm_avg_for_product(snapshot, prod)
@@ -2791,13 +2874,46 @@ class BasketPanel(QtWidgets.QWidget):
         if not ok or atm_avg is None:
             self.risk_lbl.setText("预估风险 --（无ATM行情）")
             self.risk_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:11px 'SimSun';")
+        else:
+            rc="#C62828" if risk<0 else "#2E7D32"
+            self.risk_lbl.setText(f"预估风险 {risk:+.2f}元   (ATM均价 {atm_avg:.2f})")
+            self.risk_lbl.setStyleSheet(f"color:{rc};font:bold 11px 'SimSun';")
+        self._update_vol_estimate(legs, snapshot)
+
+    def _update_vol_estimate(self, legs, snapshot):
+        """波动预估 2×6 小表：标的 ±1.5×日均波幅(VWAR9)，持有 0~5 天（Black-76 重估）。"""
+        if not legs:
+            self.vol_lbl.setText("")
+            self.vol_table.setVisible(False)
             return
-        rc="#C62828" if risk<0 else "#2E7D32"
-        self.risk_lbl.setText(f"预估风险 {risk:+.2f}元   (ATM均价 {atm_avg:.2f})")
-        self.risk_lbl.setStyleSheet(f"color:{rc};font:bold 11px 'SimSun';")
+        prod=legs[0].get("product","")
+        p_entry=None
+        for p in (snapshot or {}).get("products", []):
+            if p.get("product")==prod:
+                p_entry=p; break
+        S=float(p_entry.get("price",0) or 0) if p_entry else 0
+        vwar=p_entry.get("vwar") if p_entry else None
+        days=float(p_entry.get("days",0) or 0) if p_entry else 0
+        sc=_estimate_vol_scenarios(legs, S, vwar, days)
+        if not sc:
+            self.vol_lbl.setText("波动预估 --（等待日均波幅/IV/到期数据）")
+            self.vol_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:10px 'SimSun';")
+            self.vol_table.setVisible(False)
+            return
+        self.vol_lbl.setText(
+            f"波动预估（标的±{VOL_SCENARIO_K}×日波 {vwar:.2f}% · 剩余{days:.0f}天 · IV不变）：")
+        self.vol_lbl.setStyleSheet(f"color:{C.TEXT_MID};font:bold 10px 'SimSun';")
+        for ri,key in enumerate(("up","down")):
+            for ci,pnl in enumerate(sc[key]):
+                it=QtWidgets.QTableWidgetItem(f"{pnl:+.0f}")
+                it.setTextAlignment(QtCore.Qt.AlignCenter)
+                it.setForeground(QtGui.QColor("#2E7D32" if pnl>=0 else "#C62828"))
+                self.vol_table.setItem(ri,ci,it)
+        self.vol_table.setVisible(True)
 
     def _clear(self):
         self._basket.clear(); self._render(); self.basket_changed.emit([]); self.risk_lbl.setText("")
+        self._update_vol_estimate(None, None)
 
     def _set_qty(self, iid, qty):
         if iid in self._basket:
@@ -6496,6 +6612,7 @@ def _tqsdk_main_loop(api):
                     "market_time": mtime30,
                     "market_ts":  mts30,
                     "vix":        product_vix_map.get(code30),
+                    "vwar":       (vwar_result.get(code30) or {}).get("vwar"),
                 })
 
             # 稳定性保持：补入未过期的缓存品种
